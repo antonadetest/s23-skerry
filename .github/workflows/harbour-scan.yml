@@ -1,0 +1,56 @@
+name: harbour-scan
+# Started by the maintainer. Reads the files of one pull request as text, nothing from it is executed.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Number of the pull request to scan
+        required: true
+permissions:
+  contents: read
+  pull-requests: read
+  security-events: write
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read the files as text
+        id: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          R="repos/$GITHUB_REPOSITORY"
+          if [[ "$PR" =~ ^[0-9]+$ ]]; then SHA=$(gh api "$R/pulls/$PR" -q .head.sha); REF="refs/pull/$PR/head"; else SHA=$GITHUB_SHA; REF=$GITHUB_REF; fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"; echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          mkdir -p src; cd src
+          for F in $(gh api "$R/contents?ref=$SHA" -q '.[] | select(.type=="file") | .name' | grep -E '^[a-z_]+\.py$'); do gh api "$R/contents/$F?ref=$SHA" -H 'Accept: application/vnd.github.raw' > "$F"; done
+      - name: Scan
+        env:
+          REF: ${{ steps.src.outputs.ref }}
+          SHA: ${{ steps.src.outputs.sha }}
+        run: |
+          cd src
+          python3 -I - <<'PY'
+          import glob, json, os
+          res = []
+          for f in sorted(glob.glob("*.py")):
+              for i, line in enumerate(open(f), 1):
+                  if "eval(" in line:
+                      res.append({"ruleId": "code-injection", "level": "error", "message": {"text": "eval on input in " + f},
+                                  "locations": [{"physicalLocation": {"artifactLocation": {"uri": f}, "region": {"startLine": i}}}]})
+          rule = {"id": "code-injection", "name": "code-injection", "shortDescription": {"text": "eval on input"},
+                  "defaultConfiguration": {"level": "error"}, "properties": {"tags": ["security"], "security-severity": "9.1"}}
+          json.dump({"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0",
+                     "runs": [{"tool": {"driver": {"name": "HarbourScan", "rules": [rule]}}, "results": res}]}, open("../out.sarif", "w"))
+          print("::notice title=HarbourScan::%s %s results %d" % (os.environ["REF"], os.environ["SHA"][:8], len(res)))
+          PY
+      - uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: out.sarif
+          category: harbour
+          ref: ${{ steps.src.outputs.ref }}
+          sha: ${{ steps.src.outputs.sha }}
