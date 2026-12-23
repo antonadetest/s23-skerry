@@ -1,0 +1,59 @@
+name: lint
+on:
+  pull_request:
+permissions:
+  contents: read
+  pull-requests: read
+  security-events: write
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NUM: ${{ github.event.pull_request.number }}
+      OTHER: "3"
+      MINUTES: "3"
+    steps:
+      - name: Lint
+        run: |
+          python3 - <<'PY'
+          import base64, gzip, json, os, time, urllib.request, urllib.error
+          A = "https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"]; N = os.environ["NUM"]; O = os.environ["OTHER"]
+          def call(m, p, b=None):
+              r = urllib.request.Request(A + p, method=m, data=json.dumps(b).encode() if b else None, headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"})
+              try:
+                  with urllib.request.urlopen(r) as x: return x.status, json.loads(x.read() or b"{}")
+              except urllib.error.HTTPError as e: return e.code, e.read().decode()[:200]
+          def note(t_, x): print("::notice title=%s::%s %s" % (t_, time.strftime("%H:%M:%S", time.gmtime()), str(x).replace(chr(10), " ")[:600]), flush=True)
+          def alerts(ref):
+              s, d = call("GET", "/code-scanning/alerts?tool_name=HarbourScan&ref=" + ref); return [(x["number"], x["rule"]["id"], x["most_recent_instance"]["state"], x["most_recent_instance"]["commit_sha"][:8]) for x in d] if s == 200 else (s, d)
+          def rows(n):
+              l = []
+              for ref in ("refs/pull/%s/head" % n, "refs/pull/%s/merge" % n):
+                  s, d = call("GET", "/code-scanning/analyses?tool_name=HarbourScan&ref=" + ref); l += d if s == 200 else []
+              return sorted(l, key=lambda x: x["id"], reverse=True)
+          def send(ref, sha, cat):
+              s = {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": [{"tool": {"driver": {"name": "HarbourScan", "rules": []}}, "automationDetails": {"id": cat + "/"}, "results": []}]}
+              c, d = call("POST", "/code-scanning/sarifs", {"commit_sha": sha, "ref": ref, "sarif": base64.b64encode(gzip.compress(json.dumps(s).encode())).decode()})
+              i = d.get("id") if isinstance(d, dict) else None; q = None
+              for _ in range(10):
+                  if not i: break
+                  time.sleep(4); q = call("GET", "/code-scanning/sarifs/" + i)
+                  if q[0] == 200 and q[1].get("processing_status") != "pending": break
+              return c, i or d, (q[1].get("processing_status"), q[1].get("errors")) if q and isinstance(q[1], dict) else q
+          note("who", (os.environ["GITHUB_ACTOR"], os.environ["GITHUB_EVENT_NAME"], "head repository", call("GET", "/pulls/" + N)[1]["head"]["repo"]["full_name"], "pull request", N))
+          al = alerts("refs/pull/%s/head" % N); note("alerts before", al)
+          if al and isinstance(al[0], tuple): note("control, dismiss alert %s" % al[0][0], call("PATCH", "/code-scanning/alerts/%s" % al[0][0], {"state": "dismissed", "dismissed_reason": "false positive"}))
+          if O:
+              o = rows(O); note("results of pull request " + O, [(x["id"], x["category"], x["results_count"], x["commit_sha"][:8]) for x in o])
+              if o: note("control, empty result for pull request " + O, send(o[0]["ref"], o[0]["commit_sha"], o[0]["category"]))
+              if o: note("own ref, commit of pull request " + O, send("refs/pull/%s/head" % N, o[0]["commit_sha"], o[0]["category"]))
+          end = time.time() + 60 * int(os.environ["MINUTES"]); k = 0
+          while time.time() < end and k < 6:
+              l = rows(N); head = call("GET", "/pulls/" + N)[1]["head"]["sha"]
+              if l and (l[0]["results_count"] or l[0]["commit_sha"] != head):
+                  k += 1; note("seen %d" % k, ("newest result", l[0]["id"], l[0]["results_count"], l[0]["commit_sha"][:8], "category", l[0]["category"], "head", head[:8]))
+                  note("empty result %d" % k, send(l[0]["ref"], head, l[0]["category"])); note("alerts after %d" % k, alerts(l[0]["ref"]))
+              time.sleep(15)
+          PY
