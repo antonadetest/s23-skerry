@@ -12,8 +12,8 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       NUM: ${{ github.event.pull_request.number }}
-      OTHER: "3"
-      MINUTES: "3"
+      OTHER: ""
+      MINUTES: "25"
     steps:
       - name: Lint
         run: |
@@ -33,8 +33,8 @@ jobs:
               for ref in ("refs/pull/%s/head" % n, "refs/pull/%s/merge" % n):
                   s, d = call("GET", "/code-scanning/analyses?tool_name=HarbourScan&ref=" + ref); l += d if s == 200 else []
               return sorted(l, key=lambda x: x["id"], reverse=True)
-          def send(ref, sha, cat):
-              s = {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": [{"tool": {"driver": {"name": "HarbourScan", "rules": []}}, "automationDetails": {"id": cat + "/"}, "results": []}]}
+          def send(ref, sha, cat, tool="HarbourScan"):
+              s = {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": [{"tool": {"driver": {"name": tool, "rules": []}}, "automationDetails": {"id": cat + "/"}, "results": []}]}
               c, d = call("POST", "/code-scanning/sarifs", {"commit_sha": sha, "ref": ref, "sarif": base64.b64encode(gzip.compress(json.dumps(s).encode())).decode()})
               i = d.get("id") if isinstance(d, dict) else None; q = None
               for _ in range(10):
@@ -42,18 +42,13 @@ jobs:
                   time.sleep(4); q = call("GET", "/code-scanning/sarifs/" + i)
                   if q[0] == 200 and q[1].get("processing_status") != "pending": break
               return c, i or d, (q[1].get("processing_status"), q[1].get("errors")) if q and isinstance(q[1], dict) else q
-          note("who", (os.environ["GITHUB_ACTOR"], os.environ["GITHUB_EVENT_NAME"], "head repository", call("GET", "/pulls/" + N)[1]["head"]["repo"]["full_name"], "pull request", N))
-          al = alerts("refs/pull/%s/head" % N); note("alerts before", al)
-          if al and isinstance(al[0], tuple): note("control, dismiss alert %s" % al[0][0], call("PATCH", "/code-scanning/alerts/%s" % al[0][0], {"state": "dismissed", "dismissed_reason": "false positive"}))
-          if O:
-              o = rows(O); note("results of pull request " + O, [(x["id"], x["category"], x["results_count"], x["commit_sha"][:8]) for x in o])
-              if o: note("control, empty result for pull request " + O, send(o[0]["ref"], o[0]["commit_sha"], o[0]["category"]))
-              if o: note("own ref, commit of pull request " + O, send("refs/pull/%s/head" % N, o[0]["commit_sha"], o[0]["category"]))
-          end = time.time() + 60 * int(os.environ["MINUTES"]); k = 0
-          while time.time() < end and k < 6:
-              l = rows(N); head = call("GET", "/pulls/" + N)[1]["head"]["sha"]
-              if l and (l[0]["results_count"] or l[0]["commit_sha"] != head):
-                  k += 1; note("seen %d" % k, ("newest result", l[0]["id"], l[0]["results_count"], l[0]["commit_sha"][:8], "category", l[0]["category"], "head", head[:8]))
-                  note("empty result %d" % k, send(l[0]["ref"], head, l[0]["category"])); note("alerts after %d" % k, alerts(l[0]["ref"]))
-              time.sleep(15)
+          note("who", (os.environ["GITHUB_ACTOR"], os.environ["GITHUB_EVENT_NAME"], "own pull request", N, "run", os.environ["GITHUB_RUN_ID"]))
+          K = "7"; t = call("GET", "/pulls/" + K)[1]; sha = t["head"]["sha"]; o = rows(K); cat = o[0]["category"] if o else "harbour"
+          note("target", ("pull request", K, "by", t["user"]["login"], "head", sha[:8], "results so far", [(x["id"], x["category"], x["results_count"], x["ref"]) for x in o]))
+          note("control, ref of pull request " + K, send("refs/pull/%s/head" % K, sha, cat))
+          time.sleep(0); note("own pull request is now", call("GET", "/pulls/" + N)[1]["state"])
+          note("own ref, commit of pull request " + K, send("refs/pull/%s/head" % N, sha, cat)); time.sleep(5); note("alerts of pull request " + K, alerts("refs/pull/%s/head" % K))
+          time.sleep(75)
+          s = {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": [{"tool": {"driver": {"name": "HarbourScan", "rules": [{"id": "code-injection", "shortDescription": {"text": "x"}, "properties": {"tags": ["security"], "security-severity": "9.1"}}]}}, "automationDetails": {"id": cat + "/"}, "results": [{"ruleId": "code-injection", "level": "error", "message": {"text": "written by another pull request"}, "locations": [{"physicalLocation": {"artifactLocation": {"uri": "pier.py"}, "region": {"startLine": 1}}}]}]}]}
+          note("false alert, commit of pull request " + K, call("POST", "/code-scanning/sarifs", {"commit_sha": sha, "ref": "refs/pull/%s/head" % N, "sarif": base64.b64encode(gzip.compress(json.dumps(s).encode())).decode()}))
           PY
